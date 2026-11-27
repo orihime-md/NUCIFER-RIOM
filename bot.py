@@ -44,6 +44,18 @@ FEATURES = [
     "Ban Method info",
     "Help and Connect",
 ]
+BOT_DESCRIPTION = (
+    "What can this bot do?\n\n"
+    "Ban checks for WhatsApp numbers and TikTok shadow ban checks for videos.\n\n"
+    "Features:\n"
+    "1. WhatsApp Ban Check\n"
+    "2. TikTok Shadow Ban Check\n"
+    "3. Ban Method info\n"
+    "4. Help and Connect\n\n"
+    "Tap Start to begin. Join the channels first.\n"
+    "Built by Boltix Lab"
+)  # shown on the screen before users tap Start (max 512 characters)
+BOT_SHORT_DESCRIPTION = "WhatsApp and TikTok ban checks. Built by Boltix Lab."  # max 120 characters
 CAPTION_LIMIT = 500  # visible characters; Telegram reported this limit
 
 DARK_QUOTES = [
@@ -159,7 +171,7 @@ def parse_ban_answer(body):
     return {
         "banned": body["banned"],
         "ban_type": map_ban_type(_pick(flat, ["bantype"]), flat.get("isperma")),
-        "reason": _pick(flat, ["violationlabel", "reason", "violationreason"]) or WHATSAPP_REASON_FALLBACK,
+        "reason": _pick(flat, ["violationlabel", "reason", "violationreason"]),  # exact text, or None
         "appeal": appeal is True,  # from in_app_ban_appeal
     }
 
@@ -202,18 +214,29 @@ def map_ban_type(raw, is_perma=None):
 ACTIVE_STATUSES = {"NOT_BANNED", "NOT BANNED", "ACTIVE", "NONE", "CLEAN"}
 
 
+def format_ban_time(raw):
+    if not raw:
+        return "Not provided"
+    try:
+        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).strftime("%d %b %Y %H:%M UTC")
+    except ValueError:
+        return str(raw)[:24]
+
+
 def parse_appeal_status(body):
     """Reads /api/v2/appeal-status. Banned unless the status says the number is not banned."""
     if not isinstance(body, dict) or not body.get("status"):
         raise CheckError("The checker returned an unexpected answer. Try again.")
     status = str(body["status"]).strip().upper()
     banned = status not in ACTIVE_STATUSES
+    ban_type = map_ban_type(body.get("ban_type"), body.get("is_perma")) if banned else "Not provided"
     reason = body.get("reason")
     return {
         "banned": banned,
-        "ban_type": map_ban_type(body.get("ban_type"), body.get("is_perma")) if banned else "Not provided",
-        "reason": str(reason)[:200] if reason else WHATSAPP_REASON_FALLBACK,
-        "appeal": body.get("appeal_creation_time") not in (None, ""),  # yes once an appeal is opened
+        "ban_type": ban_type,
+        "reason": str(reason)[:200] if reason else None,
+        "appeal": ban_type == "Temporary ban",  # temporary bans can appeal; permanent bans cannot
+        "ban_time": format_ban_time(body.get("ban_time")) if banned else "-",
     }
 
 
@@ -294,6 +317,7 @@ def make_result_card(src, out_path, number, info):
     y = _label_value(draw, x, y, "TYPE", info["ban_type"], (230, 230, 230))
     y = _label_value(draw, x, y, "REASON", info["reason"], (230, 230, 230))
     y = _label_value(draw, x, y, "APPEAL", "Yes" if info["appeal"] else "No", (230, 230, 230))
+    y = _label_value(draw, x, y, "BAN TIME", info.get("ban_time", "-"), (230, 230, 230))
 
     draw.line([(x, SIZE - 90), (SIZE - 28, SIZE - 90)], fill=(110, 110, 110), width=2)
     draw.text((x, SIZE - 70), BRAND_LINE, font=load_font(22), fill=(170, 170, 170))
@@ -330,13 +354,14 @@ def features_text():
     return "\n".join(lines)
 
 
-def join_caption(name, sid):
+def join_caption(name, sid, joined=False):
     rows = [("NAME", name), ("TIME", utc_now()), ("SESSION", sid)]
+    action = "<b>Tap Open Menu to continue.</b>" if joined else "<b>Join the channels below, then tap Verify.</b>"
     return (
         f"<b>◈ {html.escape(BOT_NAME)} ◈</b>\n"
         f"<pre>{html.escape(kv_table(rows))}</pre>\n"
         f"{features_text()}\n\n"
-        "<b>Join the channels below, then tap Verify.</b>\n"
+        f"{action}\n"
         f"<i>{html.escape(BRAND_LINE)}</i>"
     )
 
@@ -359,13 +384,14 @@ def result_caption(number, info):
         ("STATUS", "BANNED" if info["banned"] else "ACTIVE"),
         ("BAN TYPE", info["ban_type"]),
         ("APPEAL", "Yes" if info["appeal"] else "No"),
+        ("BAN TIME", info.get("ban_time", "-")),
     ]
     status = "🔴 <b>BANNED</b>" if info["banned"] else "🟢 <b>ACTIVE</b>"
     return (
         f"<b>◈ BAN CHECK RESULT ◈</b>\n"
         f"<pre>{html.escape(kv_table(rows, separators=False, width=24))}</pre>\n"
         f"{status}\n"
-        + (f"<b>Reason:</b> {html.escape(info['reason'][:120])}\n" if info["banned"] else "")
+        + (f"<b>Reason:</b> {html.escape(info['reason'][:150])}\n" if info["banned"] else "")
         + f"<i>{html.escape(BRAND_LINE)}</i>"
     )
 
@@ -417,6 +443,7 @@ def share_summary(number, info):
         f"Type: {info['ban_type']}\n"
         f"Reason: {info['reason']}\n"
         f"Appeal: {'Yes' if info['appeal'] else 'No'}\n"
+        f"Ban time: {info.get('ban_time', '-')}\n"
         f"{BRAND_LINE}"
     )
 
@@ -691,6 +718,14 @@ async def show_join(bot, chat_id, user):
                join_caption(_user_name(user), s["sid"]), join_rows(missing))
 
 
+async def show_intro(bot, chat_id, user):
+    """The 'what I can do' intro, for users who have already joined."""
+    s = session(user.id)
+    await show(bot, chat_id, user.id, INTRO_SQUARE,
+               join_caption(_user_name(user), s["sid"], joined=True),
+               [[Btn("📋 Open Menu", data="menu", style="success")]])
+
+
 async def show_menu(bot, chat_id, user):
     s = session(user.id)
     await show(bot, chat_id, user.id, MENU_SQUARE, menu_caption(_user_name(user), s["sid"]), menu_rows())
@@ -752,7 +787,7 @@ async def _checker_call(method, path, **kwargs):
 
 
 async def check_with_check_endpoint(number):
-    """Kept for reference. Not called by the bot: the ban check uses /api/v2/appeal-status."""
+    """POST /api/v2/check: exact reason, active/banned status and appeal flag."""
     if not BANCHECK_API_KEY:
         raise CheckError("The ban checker is not configured yet. The admin needs to add BANCHECK_API_KEY.")
     ok, body = await _checker_call("POST", "/api/v2/check", json={"number": f"+{number}"})
@@ -762,8 +797,8 @@ async def check_with_check_endpoint(number):
     return parse_ban_answer(body)
 
 
-async def check_number(number):
-    """Ban check: calls only GET /api/v2/appeal-status."""
+async def check_with_appeal_status(number):
+    """GET /api/v2/appeal-status, trying each parameter name."""
     if not BANCHECK_API_KEY:
         raise CheckError("The ban checker is not configured yet. The admin needs to add BANCHECK_API_KEY.")
     last_status = None
@@ -776,6 +811,36 @@ async def check_number(number):
         log.warning("Appeal-status rejected parameter '%s': %s", param, str(body)[:200])
     log.warning("Appeal-status failed for every parameter name: %s", str(last_status)[:300])
     raise CheckError("The checker rejected the request. The admin needs to check the appeal-status setup.")
+
+
+async def check_number(number):
+    """Runs /api/v2/check and /api/v2/appeal-status together and combines them."""
+    if not BANCHECK_API_KEY:
+        raise CheckError("The ban checker is not configured yet. The admin needs to add BANCHECK_API_KEY.")
+    check_result, appeal_result = await asyncio.gather(
+        check_with_check_endpoint(number), check_with_appeal_status(number), return_exceptions=True)
+    check_info = None if isinstance(check_result, Exception) else check_result
+    appeal_info = None if isinstance(appeal_result, Exception) else appeal_result
+    if isinstance(check_result, Exception):
+        log.warning("Check endpoint failed: %s: %s", type(check_result).__name__, check_result)
+    if isinstance(appeal_result, Exception):
+        log.warning("Appeal-status failed: %s: %s", type(appeal_result).__name__, appeal_result)
+    if check_info is None and appeal_info is None:
+        raise CheckError("The checker is unavailable right now. Try again later.")
+
+    banned = check_info["banned"] if check_info else appeal_info["banned"]
+    info = {"banned": banned, "ban_type": "Not provided", "reason": None, "appeal": False, "ban_time": "-"}
+    if check_info:
+        info["ban_type"] = check_info["ban_type"]
+        info["reason"] = check_info["reason"]
+        info["appeal"] = check_info["appeal"] if banned else False
+    if banned and appeal_info:
+        info["ban_type"] = appeal_info["ban_type"]
+        info["appeal"] = appeal_info["appeal"]
+        info["ban_time"] = appeal_info["ban_time"]
+        info["reason"] = info["reason"] or appeal_info["reason"]
+    info["reason"] = info["reason"] or WHATSAPP_REASON_FALLBACK  # only when the endpoints give no reason
+    return info
 
 
 async def check_tiktok(url):
@@ -916,16 +981,7 @@ async def on_share(cb):
     await asyncio.to_thread(make_result_card, SECOND_IMAGE, card_path, s["number"], s["info"])
     wa_link = "https://wa.me/?text=" + quote(share_summary(s["number"], s["info"]))
     kb = to_markup([[Btn("📲 Open WhatsApp", url=wa_link)]])
-    await cb.bot.send_photo(
-        cb.message.chat.id,
-        FSInputFile(card_path),
-        caption=(
-            "<b>Save this image, then forward it in WhatsApp.</b>\n"
-            "<i>Telegram cannot attach files to WhatsApp directly.</i>\n"
-            f"<i>{html.escape(BRAND_LINE)}</i>"
-        ),
-        reply_markup=kb,
-    )
+    await cb.bot.send_photo(cb.message.chat.id, FSInputFile(card_path), reply_markup=kb)
     try:
         os.remove(card_path)
     except OSError:
@@ -1105,6 +1161,12 @@ async def main():
     prepare_assets()
     await db_init()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    try:
+        await bot.set_my_description(description=BOT_DESCRIPTION[:512])
+        await bot.set_my_short_description(short_description=BOT_SHORT_DESCRIPTION[:120])
+        log.info("Bot description set")
+    except TelegramAPIError as exc:
+        log.warning("Could not set bot description: %s", exc)
     await health_server()
     if RENDER_EXTERNAL_URL:
         asyncio.create_task(keepalive_loop(RENDER_EXTERNAL_URL))
