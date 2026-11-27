@@ -11,6 +11,10 @@ services:
         value: 3.12.8
       - key: BOT_TOKEN
         sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: DATABASE_URL
+        sync: false
       - key: BANCHECK_API_KEY
         sync: false
       - key: BANCHECK_BASE

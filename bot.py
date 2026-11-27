@@ -9,6 +9,7 @@ import random
 import re
 import secrets
 import textwrap
+import time
 from datetime import datetime, timezone
 from functools import lru_cache
 from urllib.parse import quote
@@ -17,6 +18,8 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("nucifer")
+# httpx logs every request URL at INFO, which includes the Telegram bot token. Keep it quiet.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # ======================================================================
 # EDIT THESE
@@ -79,10 +82,19 @@ CHANNEL_2_ID = _env("CHANNEL_2_ID", "@Hoshigami_anime")
 CHANNEL_2_URL = _env("CHANNEL_2_URL", "https://t.me/Hoshigami_anime")
 CONTACT_URL = _env("CONTACT_URL", "https://t.me/")
 RICH_MESSAGES_ENABLED = _env("RICH_MESSAGES_ENABLED", "true").lower() == "true"
+OWNER_ID = int(_env("OWNER_ID", "0") or 0)  # your Telegram user ID: bypasses the join gate, can broadcast
+DATABASE_URL = _env("DATABASE_URL")  # Render Postgres; stores users for broadcast
+MEMBER_CACHE_SECONDS = 60
 RAPIDAPI_KEY = _env("RAPIDAPI_KEY")
 RAPIDAPI_HOST = _env("RAPIDAPI_HOST", "tiktok-shadow-ban-checker.p.rapidapi.com")
 TIKTOK_CHECK_PATH = _env("TIKTOK_CHECK_PATH", "/api/tiktok/check")  # confirm in the RapidAPI Endpoints tab
 TIKTOK_URL_PARAM = _env("TIKTOK_URL_PARAM", "url")
+CHANNELS = [
+    {"chat": chat, "url": url, "label": f"Join {chat.lstrip('@')}"}
+    for chat, url in ((CHANNEL_1_ID, CHANNEL_1_URL), (CHANNEL_2_ID, CHANNEL_2_URL)) if chat
+]
+APPEAL_PATH = "/api/v2/appeal-status"  # GET endpoint from the Baron panel playground
+APPEAL_PARAM = _env("APPEAL_PARAM", "phone_number")  # query name; confirm in the playground's code snippet
 TIKTOK_RE = re.compile(r"https?://[^\s]*tiktok\.com/[^\s]+", re.I)
 PORT = int(_env("PORT", "10000"))
 RENDER_EXTERNAL_URL = _env("RENDER_EXTERNAL_URL")  # set automatically by Render
@@ -134,15 +146,24 @@ def _pick(flat, names):
     return None
 
 
+WHATSAPP_REASON_FALLBACK = "Not stated. Usually spam reports or bulk messaging."
+
+
 def parse_ban_answer(body):
     if not isinstance(body, dict) or not isinstance(body.get("banned"), bool):
         raise CheckError("The checker returned an unexpected answer. Try again.")
     flat = _flat(body, {})
+    banned = body["banned"]
+    appeal = banned  # banned numbers can usually appeal
+    for key in ("canappeal", "appealable", "appeal"):
+        if isinstance(flat.get(key), bool):  # an explicit yes/no from the checker wins
+            appeal = flat[key]
+            break
     return {
-        "banned": body["banned"],
+        "banned": banned,
         "ban_type": _pick(flat, ["bantype", "bankind", "category", "type"]) or "Not provided",
-        "reason": (_pick(flat, ["reason", "banreason"]) or "Not provided")[:80],
-        "banned_at": _pick(flat, ["bannedat", "bandate", "bannedon", "date"]) or "Not provided",
+        "reason": _pick(flat, ["reason", "banreason"]) or WHATSAPP_REASON_FALLBACK,
+        "appeal": appeal,
     }
 
 
@@ -169,6 +190,25 @@ def parse_tiktok_answer(body):
         "likes": _pick(flat, ["likes", "diggcount"]) or "Not provided",
         "comments": _pick(flat, ["comments", "commentcount"]) or "Not provided",
         "shares": _pick(flat, ["shares", "sharecount"]) or "Not provided",
+    }
+
+
+def parse_appeal_status(body):
+    """Details for a banned number from /api/v2/appeal-status. None if the reply is not usable."""
+    if not isinstance(body, dict) or not body.get("status"):
+        return None
+    raw_type = str(body.get("ban_type") or "").lower()
+    if body.get("is_perma") is True or "perma" in raw_type:
+        ban_type = "Permanent ban"
+    elif body.get("is_perma") is False or "hard" in raw_type or "temp" in raw_type:
+        ban_type = "Temporary ban"
+    else:
+        ban_type = "Not provided"
+    reason = body.get("reason")
+    return {
+        "ban_type": ban_type,
+        "reason": str(reason)[:200] if reason else WHATSAPP_REASON_FALLBACK,
+        "appeal": body.get("appeal_creation_time") not in (None, ""),  # yes once an appeal is opened
     }
 
 
@@ -248,7 +288,7 @@ def make_result_card(src, out_path, number, info):
                      (255, 70, 70) if banned else (80, 230, 130))
     y = _label_value(draw, x, y, "TYPE", info["ban_type"], (230, 230, 230))
     y = _label_value(draw, x, y, "REASON", info["reason"], (230, 230, 230))
-    y = _label_value(draw, x, y, "BANNED AT", info["banned_at"], (230, 230, 230))
+    y = _label_value(draw, x, y, "APPEAL", "Yes" if info["appeal"] else "No", (230, 230, 230))
 
     draw.line([(x, SIZE - 90), (SIZE - 28, SIZE - 90)], fill=(110, 110, 110), width=2)
     draw.text((x, SIZE - 70), BRAND_LINE, font=load_font(22), fill=(170, 170, 170))
@@ -291,7 +331,7 @@ def join_caption(name, sid):
         f"<b>◈ {html.escape(BOT_NAME)} ◈</b>\n"
         f"<pre>{html.escape(kv_table(rows))}</pre>\n"
         f"{features_text()}\n\n"
-        "<b>Join both channels, then tap Verify.</b>\n"
+        "<b>Join the channels below, then tap Verify.</b>\n"
         f"<i>{html.escape(BRAND_LINE)}</i>"
     )
 
@@ -312,16 +352,16 @@ def result_caption(number, info):
     rows = [
         ("NUMBER", f"+{number}"),
         ("STATUS", "BANNED" if info["banned"] else "ACTIVE"),
-        ("TYPE", info["ban_type"]),
-        ("BANNED AT", info["banned_at"]),
+        ("BAN TYPE", info["ban_type"]),
+        ("APPEAL", "Yes" if info["appeal"] else "No"),
     ]
     status = "🔴 <b>BANNED</b>" if info["banned"] else "🟢 <b>ACTIVE</b>"
     return (
         f"<b>◈ BAN CHECK RESULT ◈</b>\n"
         f"<pre>{html.escape(kv_table(rows, separators=False, width=24))}</pre>\n"
         f"{status}\n"
-        f"<b>Reason:</b> {html.escape(info['reason'][:60])}\n"
-        f"<i>{html.escape(BRAND_LINE)}</i>"
+        + (f"<b>Reason:</b> {html.escape(info['reason'][:120])}\n" if info["banned"] else "")
+        + f"<i>{html.escape(BRAND_LINE)}</i>"
     )
 
 
@@ -371,7 +411,7 @@ def share_summary(number, info):
         f"Status: {status}\n"
         f"Type: {info['ban_type']}\n"
         f"Reason: {info['reason']}\n"
-        f"Banned at: {info['banned_at']}\n"
+        f"Appeal: {'Yes' if info['appeal'] else 'No'}\n"
         f"{BRAND_LINE}"
     )
 
@@ -393,12 +433,13 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaPhoto,
+    Message,
 )
 
 
@@ -496,6 +537,39 @@ async def rich_request(bot, method, chat_id, caption, rows, message_id=None, ima
 
 
 SESSIONS = {}
+MEMORY_USERS = set()  # fallback when DATABASE_URL is not set
+_DB = None
+BROADCAST_WAIT = set()  # owner ids waiting to send the next message
+BROADCAST_PENDING = {}  # owner id -> (chat_id, message_id)
+
+
+async def db_init():
+    global _DB
+    if not DATABASE_URL:
+        log.warning("DATABASE_URL is not set: broadcast only reaches users seen since this start.")
+        return
+    import asyncpg
+    _DB = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=3)
+    await _DB.execute(
+        "CREATE TABLE IF NOT EXISTS nucifer_users (user_id BIGINT PRIMARY KEY, seen_at TIMESTAMPTZ DEFAULT now())")
+
+
+async def remember_user(uid):
+    if _DB is not None:
+        try:
+            await _DB.execute(
+                "INSERT INTO nucifer_users (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING", uid)
+            return
+        except Exception as exc:
+            log.warning("Could not save user %s: %s", uid, exc)
+    MEMORY_USERS.add(uid)
+
+
+async def all_user_ids():
+    if _DB is not None:
+        rows = await _DB.fetch("SELECT user_id FROM nucifer_users")
+        return [row["user_id"] for row in rows]
+    return list(MEMORY_USERS)
 
 
 def session(uid):
@@ -562,21 +636,38 @@ async def show(bot, chat_id, uid, image, caption, rows):
     s.update(mid=msg.message_id, chat=chat_id, image=image, rich=False, file_id=None)
 
 
-async def joined_all(bot, uid):
-    """True if the user is in every configured channel. A channel the bot cannot check counts as not joined."""
-    for channel in (CHANNEL_1_ID, CHANNEL_2_ID):
-        if not channel:
-            continue
+_MEMBER_OK_UNTIL = {}
+
+
+async def channel_status(bot, uid):
+    """Channels the user has NOT joined. None if Telegram cannot verify (e.g. bot is not an admin there)."""
+    missing = []
+    for ch in CHANNELS:
         try:
-            member = await bot.get_chat_member(channel, uid)
+            member = await bot.get_chat_member(chat_id=ch["chat"], user_id=uid)
         except TelegramAPIError as exc:
-            log.warning("Membership check failed for %s: %s", channel, exc)
-            return False
+            log.error("Could not verify membership in %s: %s", ch["chat"], exc)
+            return None  # fail closed; never silently skip a channel
         status = str(getattr(member.status, "value", member.status)).lower()
-        if status in ("left", "kicked", "banned"):
-            return False
-        if status == "restricted" and not getattr(member, "is_member", False):
-            return False
+        not_in = status in ("left", "kicked", "banned") or (
+            status == "restricted" and not bool(getattr(member, "is_member", False)))
+        if not_in:
+            missing.append(ch)
+    return missing
+
+
+async def is_member(bot, uid):
+    """True if joined everywhere, False if not, None if Telegram cannot verify. Cached briefly, like Boltix."""
+    if not CHANNELS:
+        return True
+    if _MEMBER_OK_UNTIL.get(uid, 0) > time.monotonic():
+        return True
+    missing = await channel_status(bot, uid)
+    if missing is None:
+        return None
+    if missing:
+        return False
+    _MEMBER_OK_UNTIL[uid] = time.monotonic() + MEMBER_CACHE_SECONDS
     return True
 
 
@@ -585,10 +676,14 @@ def _user_name(user):
 
 
 async def show_join(bot, chat_id, user):
+    """Join screen with only the channels this user still needs to join."""
     s = session(user.id)
     s["verified"] = False
+    missing = await channel_status(bot, user.id)
+    if missing is None:
+        missing = CHANNELS  # cannot check: show all of them
     await show(bot, chat_id, user.id, INTRO_SQUARE,
-               join_caption(_user_name(user), s["sid"]), join_rows())
+               join_caption(_user_name(user), s["sid"]), join_rows(missing))
 
 
 async def show_menu(bot, chat_id, user):
@@ -596,12 +691,12 @@ async def show_menu(bot, chat_id, user):
     await show(bot, chat_id, user.id, MENU_SQUARE, menu_caption(_user_name(user), s["sid"]), menu_rows())
 
 
-def join_rows():
-    return [
-        [Btn("✅ Join Channel 1", url=CHANNEL_1_URL, style="success"),
-         Btn("✅ Join Channel 2", url=CHANNEL_2_URL, style="success")],
-        [Btn("✅ Verify", data="verify", style="success")],
-    ]
+def join_rows(missing):
+    rows = []
+    if missing:
+        rows.append([Btn(f"✅ {ch['label']}", url=ch["url"], style="success") for ch in missing])
+    rows.append([Btn("✅ Verify", data="verify", style="success")])
+    return rows
 
 
 def menu_rows():
@@ -631,31 +726,50 @@ def result_rows():
     ]
 
 
-async def check_number(number):
-    if not BANCHECK_API_KEY:
-        raise CheckError("The ban checker is not configured yet. The admin needs to add BANCHECK_API_KEY.")
+async def _checker_call(method, path, **kwargs):
+    """One request to the Baron checker. Returns (ok, body); logs the raw output on Render."""
     try:
         async with httpx.AsyncClient(timeout=25) as client:
-            resp = await client.post(
-                f"{BANCHECK_BASE}/api/v2/check",
-                headers={
-                    "Authorization": f"Bearer {BANCHECK_API_KEY}",
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                },
-                json={"number": f"+{number}"},
+            resp = await client.request(
+                method, f"{BANCHECK_BASE}{path}",
+                headers={"Authorization": f"Bearer {BANCHECK_API_KEY}", "Accept": "application/json"},
+                **kwargs,
             )
     except httpx.HTTPError as exc:
-        log.warning("Ban checker request failed: %s", exc)
+        log.warning("Ban checker %s %s failed: %s: %s", method, path, type(exc).__name__, exc or "no details")
         raise CheckError("The checker is not responding. Try again in a moment.")
+    log.info("Ban checker raw output %s %s (HTTP %s): %s", method, path, resp.status_code, resp.text[:3000])
     try:
         body = resp.json()
     except ValueError:
         body = None
-    if not resp.is_success:
-        log.warning("Ban checker HTTP %s: %s", resp.status_code, str(body)[:300])
+    return resp.is_success, body
+
+
+async def check_number(number):
+    """Runs both endpoints at once. Banned: details from appeal-status. Not banned: the check reply."""
+    if not BANCHECK_API_KEY:
+        raise CheckError("The ban checker is not configured yet. The admin needs to add BANCHECK_API_KEY.")
+    check_call = _checker_call("POST", "/api/v2/check", json={"number": f"+{number}"})
+    appeal_call = _checker_call("GET", APPEAL_PATH, params={APPEAL_PARAM: number})
+    check_result, appeal_result = await asyncio.gather(check_call, appeal_call, return_exceptions=True)
+
+    if isinstance(check_result, CheckError):
+        raise check_result
+    if isinstance(check_result, Exception):
         raise CheckError("The checker is unavailable right now. Try again later.")
-    return parse_ban_answer(body)
+    ok, body = check_result
+    if not ok:
+        log.warning("Ban checker check HTTP error: %s", str(body)[:300])
+        raise CheckError("The checker is unavailable right now. Try again later.")
+    info = parse_ban_answer(body)
+
+    if info["banned"] and not isinstance(appeal_result, Exception):
+        ok_appeal, appeal_body = appeal_result
+        details = parse_appeal_status(appeal_body) if ok_appeal else None
+        if details:
+            info.update(details)  # ban type, reason and appeal come from the appeal-status reply
+    return info
 
 
 async def check_tiktok(url):
@@ -673,7 +787,7 @@ async def check_tiktok(url):
                 },
             )
     except httpx.HTTPError as exc:
-        log.warning("TikTok checker request failed: %s", exc)
+        log.warning("TikTok checker request failed: %s: %s", type(exc).__name__, exc or "no details")
         raise CheckError("The TikTok checker is not responding. Try again in a moment.")
     try:
         body = resp.json()
@@ -686,10 +800,19 @@ async def check_tiktok(url):
 
 
 async def require_verified(bot, chat_id, user):
-    s = session(user.id)
-    if s["verified"] or await joined_all(bot, user.id):
-        s["verified"] = True
+    """Join gate run before every feature, like Boltix's ChannelGateMiddleware."""
+    await remember_user(user.id)
+    if OWNER_ID and user.id == OWNER_ID:
         return True
+    status = await is_member(bot, user.id)
+    if status is True:
+        return True
+    if status is None:
+        await show(bot, chat_id, user.id, INTRO_SQUARE,
+                   f"<b>⚠ Couldn't verify your membership right now. Try again in a moment.</b>\n"
+                   f"<i>{html.escape(BRAND_LINE)}</i>",
+                   [[Btn("✅ Verify", data="verify", style="success")]])
+        return False
     await show_join(bot, chat_id, user)
     return False
 
@@ -703,23 +826,26 @@ SQUARE_BACKGROUNDS = []
 @dp.message(CommandStart())
 async def on_start(message):
     session(message.from_user.id)["mid"] = None  # fresh screen on /start
-    if await joined_all(message.bot, message.from_user.id):
-        session(message.from_user.id)["verified"] = True
+    if await require_verified(message.bot, message.chat.id, message.from_user):
         await show_menu(message.bot, message.chat.id, message.from_user)
-    else:
-        await show_join(message.bot, message.chat.id, message.from_user)
 
 
 @dp.callback_query(F.data == "verify")
 async def on_verify(cb):
     user = cb.from_user
     session(user.id)["mid"] = cb.message.message_id
-    if await joined_all(cb.bot, user.id):
-        session(user.id)["verified"] = True
+    if OWNER_ID and user.id == OWNER_ID:
+        status = True
+    else:
+        status = await is_member(cb.bot, user.id)
+    if status is True:
         await cb.answer("Verified ✅")
         await show_menu(cb.bot, cb.message.chat.id, user)
+    elif status is None:
+        await cb.answer("Couldn't verify right now. Try again.", show_alert=True)
     else:
-        await cb.answer("Join both channels first.", show_alert=True)
+        await cb.answer("Join the channels first.", show_alert=True)
+        await show_join(cb.bot, cb.message.chat.id, user)
 
 
 @dp.callback_query(F.data == "menu")
@@ -821,6 +947,73 @@ async def handle_tiktok(message, url):
                tiktok_caption(info), tiktok_rows())
 
 
+def _owner_is_writing(message):
+    return bool(message.from_user) and message.from_user.id in BROADCAST_WAIT
+
+
+@dp.message(Command("broadcast"))
+async def on_broadcast_command(message: Message):
+    if message.from_user.id != OWNER_ID:
+        return
+    BROADCAST_WAIT.add(message.from_user.id)
+    await message.answer("Send the message to broadcast (text, photo, or video). Send /cancel to stop.")
+
+
+@dp.message(_owner_is_writing)
+async def on_broadcast_content(message: Message):
+    uid = message.from_user.id
+    text = (message.text or "").strip()
+    if text.lower() == "/cancel":
+        BROADCAST_WAIT.discard(uid)
+        await message.answer("Broadcast cancelled.")
+        return
+    if text.startswith("/"):
+        return  # other commands still work while waiting
+    BROADCAST_WAIT.discard(uid)
+    BROADCAST_PENDING[uid] = (message.chat.id, message.message_id)
+    count = len(await all_user_ids())
+    await message.answer(
+        f"Send this to <b>{count}</b> users?",
+        reply_markup=to_markup([
+            [Btn("✅ Send to all", data="bc_send", style="success")],
+            [Btn("❌ Cancel", data="bc_cancel", style="danger")],
+        ]),
+    )
+
+
+@dp.callback_query(F.data == "bc_cancel")
+async def on_bc_cancel(cb):
+    BROADCAST_PENDING.pop(cb.from_user.id, None)
+    await cb.answer("Broadcast cancelled.")
+
+
+@dp.callback_query(F.data == "bc_send")
+async def on_bc_send(cb):
+    pending = BROADCAST_PENDING.pop(cb.from_user.id, None)
+    if not pending:
+        await cb.answer("Nothing to send. Use /broadcast again.", show_alert=True)
+        return
+    await cb.answer("Broadcasting...")
+    asyncio.create_task(run_broadcast(cb.bot, cb.message.chat.id, pending))
+
+
+async def run_broadcast(bot, owner_chat, pending):
+    from_chat, message_id = pending
+    user_ids = await all_user_ids()
+    sent = failed = 0
+    for uid in user_ids:
+        try:
+            await bot.copy_message(chat_id=uid, from_chat_id=from_chat, message_id=message_id)
+            sent += 1
+        except TelegramAPIError:
+            failed += 1  # blocked the bot, deleted the account, or Telegram refused
+        await asyncio.sleep(0.05)  # stay under Telegram's rate limit
+    await bot.send_message(
+        owner_chat,
+        f"📣 <b>Broadcast finished</b>\nUsers: <b>{len(user_ids)}</b>\nSent: <b>{sent}</b>\nFailed: <b>{failed}</b>",
+    )
+
+
 @dp.message(F.text)
 async def on_number(message):
     text = message.text or ""
@@ -904,6 +1097,7 @@ async def main():
     if not BANCHECK_API_KEY:
         log.warning("BANCHECK_API_KEY is not set. Ban checks will show a setup message.")
     prepare_assets()
+    await db_init()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     await health_server()
     if RENDER_EXTERNAL_URL:
