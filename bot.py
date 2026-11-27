@@ -1,5 +1,6 @@
 """NUCIFER RIOM - WhatsApp ban checker Telegram bot.  Built by Boltix Lab."""
 import asyncio
+import contextlib
 import glob
 import html
 import json
@@ -44,21 +45,7 @@ FEATURES = [
     "Ban Method info",
     "Help and Connect",
 ]
-BOT_DESCRIPTION = (
-    "What can this bot do?\n\n"
-    "Ban checks for WhatsApp numbers and TikTok shadow ban checks for videos.\n\n"
-    "Features:\n"
-    "1. WhatsApp Ban Check\n"
-    "2. TikTok Shadow Ban Check\n"
-    "3. Ban Method info\n"
-    "4. Help and Connect\n\n"
-    "Tap Start to begin. Join the channels first.\n"
-    "Built by Boltix Lab"
-)  # shown on the screen before users tap Start (max 512 characters)
-BOT_SHORT_DESCRIPTION = "WhatsApp and TikTok ban checks. Built by Boltix Lab."  # max 120 characters
-# Telegram photo captions allow up to 1,024 characters after entity parsing.
-# Keep a small safety margin for emoji and HTML entities.
-CAPTION_LIMIT = 1000
+CAPTION_LIMIT = 500  # visible characters; Telegram reported this limit
 
 DARK_QUOTES = [
     "The dark does not hide what is true. It only waits.",
@@ -76,8 +63,7 @@ DARK_QUOTES = [
 BASE = os.path.dirname(os.path.abspath(__file__))
 BG_DIR = BASE  # all images sit in the same folder as bot.py
 MENU_IMAGE = os.path.join(BASE, "menu.jpg")
-INTRO_IMAGE = os.path.join(BASE, "intro.jpg")  # retained as the original portrait intro artwork
-DESCRIPTION_BANNER_IMAGE = os.path.join(BASE, "description-banner.jpg")
+INTRO_IMAGE = os.path.join(BASE, "intro.jpg")  # the /start intro screen
 SECOND_IMAGE = os.path.join(BASE, "second_image.jpg")  # drawn on only for Share to WhatsApp
 WORK = os.path.join("/tmp", "nucifer")
 
@@ -96,41 +82,11 @@ CHANNEL_1_URL = _env("CHANNEL_1_URL", "https://t.me/Boltix_labs")
 CHANNEL_2_ID = _env("CHANNEL_2_ID", "@Hoshigami_anime")
 CHANNEL_2_URL = _env("CHANNEL_2_URL", "https://t.me/Hoshigami_anime")
 CONTACT_URL = _env("CONTACT_URL", "https://t.me/")
-# Telegram's regular sendPhoto/editMessageMedia methods are the reliable fast path.
-# Rich Messages remain optional, but are disabled by default because they are not
-# available on every Bot API deployment.
-RICH_MESSAGES_ENABLED = _env("RICH_MESSAGES_ENABLED", "false").lower() == "true"
-
-
-def _parse_owner_ids(*values):
-    """Accept one or more numeric Telegram user IDs, separated by commas/spaces."""
-    result = set()
-    for value in values:
-        for token in re.split(r"[,;\s]+", str(value or "").strip()):
-            token = token.strip().strip("\"'")
-            if re.fullmatch(r"\d{1,20}", token):
-                try:
-                    result.add(int(token))
-                except ValueError:
-                    pass
-    return frozenset(result)
-
-
-OWNER_IDS = _parse_owner_ids(_env("OWNER_IDS"), _env("OWNER_ID"))
-# Backwards-compatible single-owner value for any external code that imports it.
-OWNER_ID = next(iter(sorted(OWNER_IDS)), 0)
-
-
-def is_owner(user_or_id):
-    uid = getattr(user_or_id, "id", user_or_id)
-    try:
-        return int(uid) in OWNER_IDS
-    except (TypeError, ValueError):
-        return False
-
-
+RICH_MESSAGES_ENABLED = _env("RICH_MESSAGES_ENABLED", "true").lower() == "true"
+_owner_digits = re.sub(r"\D", "", _env("OWNER_ID"))  # digits only, so "123456 " or "id: 123456" still work
+OWNER_ID = int(_owner_digits) if _owner_digits else 0  # bypasses the join gate, can broadcast
 DATABASE_URL = _env("DATABASE_URL")  # Render Postgres; stores users for broadcast
-MEMBER_CHECK_TIMEOUT = 5.0
+MEMBER_CACHE_SECONDS = 60
 RAPIDAPI_KEY = _env("RAPIDAPI_KEY")
 RAPIDAPI_HOST = _env("RAPIDAPI_HOST", "tiktok-shadow-ban-checker.p.rapidapi.com")
 TIKTOK_CHECK_PATH = _env("TIKTOK_CHECK_PATH", "/api/tiktok/check")  # confirm in the RapidAPI Endpoints tab
@@ -141,8 +97,7 @@ CHANNELS = [
 ]
 APPEAL_PATH = "/api/v2/appeal-status"
 APPEAL_PARAM_CANDIDATES = [p for p in dict.fromkeys(
-    [_env("APPEAL_PARAM"), "phone_number", "phone", "number"]) if p]
-APPEAL_PARAM_CACHED = [_env("APPEAL_PARAM") or None]
+    [_env("APPEAL_PARAM"), "phone_number", "phone", "number"]) if p]  # first one the server accepts is kept
 TIKTOK_RE = re.compile(r"https?://[^\s]*tiktok\.com/[^\s]+", re.I)
 PORT = int(_env("PORT", "10000"))
 RENDER_EXTERNAL_URL = _env("RENDER_EXTERNAL_URL")  # set automatically by Render
@@ -150,6 +105,7 @@ SIZE = 1024
 PANEL_W = 420
 IMG_W = SIZE - PANEL_W
 RICH_UNAVAILABLE = [False]
+HTTP_CLIENT = None  # one shared connection pool for Telegram and checker calls
 
 # ======================================================================
 # PURE HELPERS (parsing, tables, images)
@@ -318,22 +274,6 @@ def make_square(src, out_path):
     return out_path
 
 
-def make_banner(src, out_path):
-    """Optimize the 16:9 banner without cropping or needlessly upscaling it."""
-    img = Image.open(src).convert("RGB")
-    if os.path.exists(out_path):
-        try:
-            with Image.open(out_path) as existing:
-                if existing.size == img.size:
-                    return out_path
-        except OSError:
-            pass
-    # Keep the supplied 640×360 source size; only downscale unusually large replacements.
-    img.thumbnail((1280, 720), Image.Resampling.LANCZOS)
-    img.save(out_path, "JPEG", quality=90, optimize=True, progressive=True)
-    return out_path
-
-
 def _label_value(draw, x, y, label, value, fill):
     draw.text((x, y), label, font=load_font(18), fill=(150, 150, 150))
     y += 26
@@ -377,32 +317,8 @@ def make_result_card(src, out_path, number, info):
 
 
 def visible_length(caption):
-    """Count visible text after stripping HTML and decoding entities.
-
-    UTF-16 code units provide a conservative count for Telegram's entity model,
-    especially for emoji and other supplementary Unicode characters.
-    """
-    plain = html.unescape(re.sub(r"<[^>]+>", "", caption or ""))
-    return len(plain.encode("utf-16-le")) // 2
-
-
-def fit_caption(caption, limit=CAPTION_LIMIT):
-    """Keep a caption within Telegram's 1,024-character photo-caption limit."""
-    caption = caption or ""
-    if visible_length(caption) <= limit:
-        return caption
-
-    # The fallback is plain text so truncation can never leave broken HTML tags.
-    plain = html.unescape(re.sub(r"<[^>]+>", "", caption))
-    kept = []
-    used = 0
-    for char in plain:
-        units = len(char.encode("utf-16-le")) // 2
-        if used + units > limit - 1:
-            break
-        kept.append(char)
-        used += units
-    return html.escape("".join(kept)) + "…"
+    """Length as Telegram counts it: HTML tags removed, entities decoded."""
+    return len(html.unescape(re.sub(r"<[^>]+>", "", caption)))
 
 
 def utc_now():
@@ -536,6 +452,17 @@ from types import SimpleNamespace
 
 import httpx
 from aiohttp import web
+from aiogram.exceptions import TelegramRetryAfter
+
+
+def _shared_client():
+    global HTTP_CLIENT
+    if HTTP_CLIENT is None or HTTP_CLIENT.is_closed:
+        HTTP_CLIENT = httpx.AsyncClient(
+            timeout=45,
+            limits=httpx.Limits(max_connections=100, max_keepalive_connections=30),
+        )
+    return HTTP_CLIENT
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
@@ -629,8 +556,7 @@ async def rich_request(bot, method, chat_id, caption, rows, message_id=None, ima
     if file_id is None:
         with open(image_path, "rb") as stream:
             files = {upload: (os.path.basename(image_path), stream.read(), "image/jpeg")}
-    timeout = httpx.Timeout(8.0, connect=3.0)
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with contextlib.nullcontext(_shared_client()) as client:
         resp = await client.post(f"https://api.telegram.org/bot{bot.token}/{method}", data=data, files=files)
     try:
         payload = resp.json()
@@ -645,9 +571,8 @@ async def rich_request(bot, method, chat_id, caption, rows, message_id=None, ima
 
 
 SESSIONS = {}
-MEMORY_USERS = set()  # in-memory fallback and current-process recent users
-DB_SEEN_USERS = set()
-DB_WRITE_TASKS = set()
+MEMORY_USERS = set()  # fallback when DATABASE_URL is not set
+_SEEN_USERS = set()  # users already saved this run
 _DB = None
 BROADCAST_WAIT = set()  # owner ids waiting to send the next message
 BROADCAST_PENDING = {}  # owner id -> (chat_id, message_id)
@@ -658,60 +583,27 @@ async def db_init():
     if not DATABASE_URL:
         log.warning("DATABASE_URL is not set: broadcast only reaches users seen since this start.")
         return
-    try:
-        import asyncpg
-        _DB = await asyncpg.create_pool(
-            DATABASE_URL, min_size=1, max_size=3, timeout=5, command_timeout=5
-        )
-        await asyncio.wait_for(
-            _DB.execute(
-                "CREATE TABLE IF NOT EXISTS nucifer_users (user_id BIGINT PRIMARY KEY, seen_at TIMESTAMPTZ DEFAULT now())"
-            ),
-            timeout=5,
-        )
-        log.info("User database connected")
-    except Exception as exc:
-        log.warning("Database unavailable; using in-memory user list: %s", exc)
-        if _DB is not None:
-            try:
-                await _DB.close()
-            except Exception:
-                pass
-        _DB = None
-
-
-async def _save_user(uid):
-    if _DB is None:
-        return
-    try:
-        await asyncio.wait_for(
-            _DB.execute(
-                "INSERT INTO nucifer_users (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING", uid
-            ),
-            timeout=3,
-        )
-    except Exception as exc:
-        log.warning("Could not save user %s: %s", uid, exc)
+    import asyncpg
+    _DB = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=3)
+    await _DB.execute(
+        "CREATE TABLE IF NOT EXISTS nucifer_users (user_id BIGINT PRIMARY KEY, seen_at TIMESTAMPTZ DEFAULT now())")
 
 
 async def remember_user(uid):
-    """Record a user without making the command wait on a database round trip."""
+    if _DB is not None:
+        try:
+            await _DB.execute(
+                "INSERT INTO nucifer_users (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING", uid)
+            return
+        except Exception as exc:
+            log.warning("Could not save user %s: %s", uid, exc)
     MEMORY_USERS.add(uid)
-    if _DB is None or uid in DB_SEEN_USERS:
-        return
-    DB_SEEN_USERS.add(uid)
-    task = asyncio.create_task(_save_user(uid))
-    DB_WRITE_TASKS.add(task)
-    task.add_done_callback(DB_WRITE_TASKS.discard)
 
 
 async def all_user_ids():
     if _DB is not None:
-        try:
-            rows = await asyncio.wait_for(_DB.fetch("SELECT user_id FROM nucifer_users"), timeout=5)
-            return list(set(MEMORY_USERS).union(row["user_id"] for row in rows))
-        except Exception as exc:
-            log.warning("Could not fetch broadcast recipients from database: %s", exc)
+        rows = await _DB.fetch("SELECT user_id FROM nucifer_users")
+        return [row["user_id"] for row in rows]
     return list(MEMORY_USERS)
 
 
@@ -728,19 +620,8 @@ def session(uid):
     })
 
 
-PHOTO_FILE_IDS = {}  # Telegram file_id cache: uploads each fixed image only once.
-
-
 async def show(bot, chat_id, uid, image, caption, rows):
-    """Render one screen; serialize edits per user to avoid racing message IDs."""
-    s = session(uid)
-    lock = s.setdefault("_render_lock", asyncio.Lock())
-    async with lock:
-        await _show_screen(bot, chat_id, uid, image, fit_caption(caption), rows)
-
-
-async def _show_screen(bot, chat_id, uid, image, caption, rows):
-    """Use standard Telegram photo messages, with optional one-shot Rich Message fallback."""
+    """Edit the user's current screen, or send it. Rich Message first, standard photo as fallback."""
     s = session(uid)
     mid = s.get("mid")
     if RICH_MESSAGES_ENABLED and not RICH_UNAVAILABLE[0]:
@@ -764,60 +645,24 @@ async def _show_screen(bot, chat_id, uid, image, caption, rows):
             s["rich"] = True
             return
         except Exception as exc:
-            # Never repeat a slow/unsupported rich call for every screen.
-            RICH_UNAVAILABLE[0] = True
-            log.warning("Rich Message unavailable; switching to native Telegram photos: %s", exc)
+            if "message is not modified" in str(exc).lower():
+                return
+            log.warning("Rich Message failed, using standard photo: %s", exc)
 
     kb = to_markup(rows) if rows else None
-    cached_file_id = PHOTO_FILE_IDS.get(image)
-    photo = cached_file_id or FSInputFile(image)
-
     if mid and not s.get("rich"):
         try:
-            edited = await bot.edit_message_media(
-                chat_id=chat_id,
-                message_id=mid,
-                media=InputMediaPhoto(media=photo, caption=caption, parse_mode=ParseMode.HTML),
+            await bot.edit_message_media(
+                chat_id=chat_id, message_id=mid,
+                media=InputMediaPhoto(media=FSInputFile(image), caption=caption, parse_mode=ParseMode.HTML),
                 reply_markup=kb,
             )
-            if getattr(edited, "photo", None):
-                PHOTO_FILE_IDS[image] = edited.photo[-1].file_id
-            s.update(image=image, chat=chat_id, rich=False, file_id=None)
+            s["image"] = image
             return
         except TelegramAPIError as exc:
             if "not modified" in str(exc).lower():
                 return
-            # A stale cached file_id should not prevent the local file upload fallback.
-            if cached_file_id:
-                PHOTO_FILE_IDS.pop(image, None)
-                photo = FSInputFile(image)
-                try:
-                    edited = await bot.edit_message_media(
-                        chat_id=chat_id,
-                        message_id=mid,
-                        media=InputMediaPhoto(media=photo, caption=caption, parse_mode=ParseMode.HTML),
-                        reply_markup=kb,
-                    )
-                    if getattr(edited, "photo", None):
-                        PHOTO_FILE_IDS[image] = edited.photo[-1].file_id
-                    s.update(image=image, chat=chat_id, rich=False, file_id=None)
-                    return
-                except TelegramAPIError as retry_exc:
-                    if "not modified" in str(retry_exc).lower():
-                        return
-                    log.debug("Could not edit screen %s; sending a replacement: %s", mid, retry_exc)
-            else:
-                log.debug("Could not edit screen %s; sending a replacement: %s", mid, exc)
-
-    msg = await bot.send_photo(
-        chat_id=chat_id,
-        photo=photo,
-        caption=caption,
-        parse_mode=ParseMode.HTML,
-        reply_markup=kb,
-    )
-    if getattr(msg, "photo", None):
-        PHOTO_FILE_IDS[image] = msg.photo[-1].file_id
+    msg = await bot.send_photo(chat_id, FSInputFile(image), caption=caption, reply_markup=kb)
     if mid and mid != msg.message_id:
         try:
             await bot.delete_message(chat_id, mid)
@@ -826,80 +671,73 @@ async def _show_screen(bot, chat_id, uid, image, caption, rows):
     s.update(mid=msg.message_id, chat=chat_id, image=image, rich=False, file_id=None)
 
 
-_MEMBER_CHECKS = {}
+_MEMBER_OK_UNTIL = {}  # user id -> time until a passed check is trusted (fast path)
 
 
-async def _fetch_channel_status(bot, uid):
-    """Check all required channels concurrently; return None on verification failure."""
-    if not CHANNELS:
-        return []
-
-    async def check_one(channel):
+async def _one_channel(bot, ch, uid):
+    """Status of one channel for one user. Retries once after Telegram's flood wait. None if unknown."""
+    for attempt in range(2):
         try:
-            member = await asyncio.wait_for(
-                bot.get_chat_member(chat_id=channel["chat"], user_id=uid),
-                timeout=MEMBER_CHECK_TIMEOUT,
-            )
-            status = str(getattr(member.status, "value", member.status)).lower()
-            not_in = status in ("left", "kicked", "banned") or (
-                status == "restricted" and not bool(getattr(member, "is_member", False))
-            )
-            return channel, not_in, None
-        except (TelegramAPIError, asyncio.TimeoutError) as exc:
-            return channel, None, exc
-        except Exception as exc:
-            return channel, None, exc
-
-    results = await asyncio.gather(*(check_one(ch) for ch in CHANNELS))
-    missing = []
-    errors = []
-    for channel, not_in, error in results:
-        if error is not None:
-            errors.append((channel, error))
-        elif not_in:
-            missing.append(channel)
-    if errors:
-        for channel, error in errors:
-            log.warning("Could not verify membership in %s: %s", channel["chat"], error)
-        return None
-    return missing
-
-
-def _clear_membership_task(uid, task):
-    if _MEMBER_CHECKS.get(uid) is task:
-        _MEMBER_CHECKS.pop(uid, None)
+            member = await bot.get_chat_member(chat_id=ch["chat"], user_id=uid)
+        except TelegramRetryAfter as exc:
+            if attempt == 0:
+                await asyncio.sleep(min(exc.retry_after, 3))
+                continue
+            return None
+        except TelegramAPIError as exc:
+            log.error("Could not verify membership in %s: %s", ch["chat"], exc)
+            return None
+        status = str(getattr(member.status, "value", member.status)).lower()
+        not_in = status in ("left", "kicked", "banned") or (
+            status == "restricted" and not bool(getattr(member, "is_member", False)))
+        return ch if not_in else False
+    return None
 
 
 async def channel_status(bot, uid):
-    """Fresh membership check for each action; overlapping checks for one user coalesce."""
-    task = _MEMBER_CHECKS.get(uid)
-    if task is None or task.done():
-        task = asyncio.create_task(_fetch_channel_status(bot, uid))
-        _MEMBER_CHECKS[uid] = task
-        task.add_done_callback(lambda finished, user_id=uid: _clear_membership_task(user_id, finished))
-    try:
-        return await asyncio.shield(task)
-    except Exception as exc:
-        log.warning("Membership verification failed for user %s: %s", uid, exc)
+    """Channels the user has NOT joined, checked in parallel. None if any channel could not be checked."""
+    results = await asyncio.gather(*(_one_channel(bot, ch, uid) for ch in CHANNELS))
+    if any(r is None for r in results):
+        return None  # fail closed; never silently skip a channel
+    return [r for r in results if r]
+
+
+async def is_member(bot, uid, fresh=False):
+    """True if joined everywhere, False if not, None if Telegram cannot verify.
+    A passed check is trusted for 60 seconds; Verify always checks fresh."""
+    if not CHANNELS:
+        return True
+    if not fresh and _MEMBER_OK_UNTIL.get(uid, 0) > time.monotonic():
+        return True
+    missing = await channel_status(bot, uid)
+    if missing is None:
+        _MEMBER_OK_UNTIL.pop(uid, None)
         return None
+    if missing:
+        _MEMBER_OK_UNTIL.pop(uid, None)
+        return False
+    _MEMBER_OK_UNTIL[uid] = time.monotonic() + MEMBER_CACHE_SECONDS
+    return True
 
 
 def _user_name(user):
     return (user.full_name or "User")[:30]
 
 
-async def show_join(bot, chat_id, user, missing):
-    """Join screen; uses the membership result already fetched by the gate."""
+async def show_join(bot, chat_id, user):
+    """Join screen with only the channels this user still needs to join."""
     s = session(user.id)
     s["verified"] = False
+    missing = await channel_status(bot, user.id)
+    if missing is None:
+        missing = CHANNELS  # cannot check: show all of them
     await show(bot, chat_id, user.id, INTRO_SQUARE,
                join_caption(_user_name(user), s["sid"]), join_rows(missing))
 
 
 async def show_intro(bot, chat_id, user):
-    """Show the original intro screen after successful channel verification."""
+    """The 'what I can do' intro, for users who have already joined."""
     s = session(user.id)
-    s["verified"] = True
     await show(bot, chat_id, user.id, INTRO_SQUARE,
                join_caption(_user_name(user), s["sid"], joined=True),
                [[Btn("📋 Open Menu", data="menu", style="success")]])
@@ -945,32 +783,19 @@ def result_rows():
     ]
 
 
-_HTTP_CLIENT = None
-
-
-async def http_client():
-    """Reuse a pooled HTTP client for checker requests to avoid reconnect overhead."""
-    global _HTTP_CLIENT
-    if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
-        timeout = httpx.Timeout(18.0, connect=5.0)
-        limits = httpx.Limits(max_connections=40, max_keepalive_connections=20)
-        _HTTP_CLIENT = httpx.AsyncClient(timeout=timeout, limits=limits)
-    return _HTTP_CLIENT
-
-
 async def _checker_call(method, path, **kwargs):
     """One request to the Baron checker. Returns (ok, body); logs the raw output on Render."""
     try:
-        client = await http_client()
-        resp = await client.request(
-            method, f"{BANCHECK_BASE}{path}",
-            headers={"Authorization": f"Bearer {BANCHECK_API_KEY}", "Accept": "application/json"},
-            **kwargs,
-        )
+        async with contextlib.nullcontext(_shared_client()) as client:
+            resp = await client.request(
+                method, f"{BANCHECK_BASE}{path}",
+                headers={"Authorization": f"Bearer {BANCHECK_API_KEY}", "Accept": "application/json"},
+                **kwargs,
+            )
     except httpx.HTTPError as exc:
-        log.warning("Ban checker %s %s failed: %s", method, path, type(exc).__name__)
+        log.warning("Ban checker %s %s failed: %s: %s", method, path, type(exc).__name__, exc or "no details")
         raise CheckError("The checker is not responding. Try again in a moment.")
-    log.info("Ban checker %s %s -> HTTP %s", method, path, resp.status_code)
+    log.info("Ban checker raw output %s %s (HTTP %s): %s", method, path, resp.status_code, resp.text[:3000])
     try:
         body = resp.json()
     except ValueError:
@@ -994,15 +819,10 @@ async def check_with_appeal_status(number):
     if not BANCHECK_API_KEY:
         raise CheckError("The ban checker is not configured yet. The admin needs to add BANCHECK_API_KEY.")
     last_status = None
-    preferred = APPEAL_PARAM_CACHED[0]
-    candidates = ([preferred] if preferred else []) + [
-        param for param in APPEAL_PARAM_CANDIDATES if param != preferred
-    ]
-    for param in candidates:
+    for param in APPEAL_PARAM_CANDIDATES:
         ok, body = await _checker_call("GET", APPEAL_PATH, params={param: number})
         if ok:
-            APPEAL_PARAM_CACHED[0] = param
-            log.info("Appeal-status parameter selected: '%s'", param)
+            log.info("Appeal-status accepted parameter name '%s'", param)
             return parse_appeal_status(body)
         last_status = body
         log.warning("Appeal-status rejected parameter '%s': %s", param, str(body)[:200])
@@ -1044,18 +864,18 @@ async def check_tiktok(url):
     if not RAPIDAPI_KEY:
         raise CheckError("The TikTok checker is not configured yet. The admin needs to add RAPIDAPI_KEY.")
     try:
-        client = await http_client()
-        resp = await client.get(
-            f"https://{RAPIDAPI_HOST}{TIKTOK_CHECK_PATH}",
-            params={TIKTOK_URL_PARAM: url},
-            headers={
-                "X-RapidAPI-Key": RAPIDAPI_KEY,
-                "X-RapidAPI-Host": RAPIDAPI_HOST,
-                "Accept": "application/json",
-            },
-        )
+        async with contextlib.nullcontext(_shared_client()) as client:
+            resp = await client.get(
+                f"https://{RAPIDAPI_HOST}{TIKTOK_CHECK_PATH}",
+                params={TIKTOK_URL_PARAM: url},
+                headers={
+                    "X-RapidAPI-Key": RAPIDAPI_KEY,
+                    "X-RapidAPI-Host": RAPIDAPI_HOST,
+                    "Accept": "application/json",
+                },
+            )
     except httpx.HTTPError as exc:
-        log.warning("TikTok checker request failed: %s", type(exc).__name__)
+        log.warning("TikTok checker request failed: %s: %s", type(exc).__name__, exc or "no details")
         raise CheckError("The TikTok checker is not responding. Try again in a moment.")
     try:
         body = resp.json()
@@ -1068,28 +888,23 @@ async def check_tiktok(url):
 
 
 async def require_verified(bot, chat_id, user):
-    """Run the force-join check before every user feature action."""
-    if user is None:
-        return False
-    await remember_user(user.id)  # schedules persistence; never waits on database I/O
-    if is_owner(user):
+    """Join gate run before every feature, like Boltix's ChannelGateMiddleware."""
+    if user.id not in _SEEN_USERS:
+        _SEEN_USERS.add(user.id)
+        asyncio.create_task(remember_user(user.id))  # does not hold up the reply
+    if OWNER_ID and user.id == OWNER_ID:
         return True
-
-    missing = await channel_status(bot, user.id)
-    if missing is None:
-        await show(
-            bot, chat_id, user.id, INTRO_SQUARE,
-            f"<b>⚠ Couldn't verify channel membership right now.</b>\n"
-            f"<i>Please tap Verify again shortly.</i>\n"
-            f"<i>{html.escape(BRAND_LINE)}</i>",
-            [[Btn("✅ Retry verification", data="verify", style="success")]],
-        )
+    status = await is_member(bot, user.id)
+    if status is True:
+        return True
+    if status is None:
+        await show(bot, chat_id, user.id, INTRO_SQUARE,
+                   f"<b>⚠ Couldn't verify your membership right now. Try again in a moment.</b>\n"
+                   f"<i>{html.escape(BRAND_LINE)}</i>",
+                   [[Btn("✅ Verify", data="verify", style="success")]])
         return False
-    if missing:
-        await show_join(bot, chat_id, user, missing)
-        return False
-    return True
-
+    await show_join(bot, chat_id, user)
+    return False
 
 
 dp = Dispatcher()
@@ -1102,27 +917,25 @@ SQUARE_BACKGROUNDS = []
 async def on_start(message):
     session(message.from_user.id)["mid"] = None  # fresh screen on /start
     if await require_verified(message.bot, message.chat.id, message.from_user):
-        await show_intro(message.bot, message.chat.id, message.from_user)
+        await show_menu(message.bot, message.chat.id, message.from_user)
 
 
 @dp.callback_query(F.data == "verify")
 async def on_verify(cb):
     user = cb.from_user
     session(user.id)["mid"] = cb.message.message_id
-    await remember_user(user.id)
-    if is_owner(user):
-        await cb.answer("Verified ✅")
-        await show_intro(cb.bot, cb.message.chat.id, user)
-        return
-    missing = await channel_status(cb.bot, user.id)
-    if missing is None:
-        await cb.answer("Couldn't verify right now. Try again shortly.", show_alert=True)
-    elif missing:
-        await cb.answer("Join the channels first.", show_alert=True)
-        await show_join(cb.bot, cb.message.chat.id, user, missing)
+    if OWNER_ID and user.id == OWNER_ID:
+        status = True
     else:
+        status = await is_member(cb.bot, user.id, fresh=True)
+    if status is True:
         await cb.answer("Verified ✅")
-        await show_intro(cb.bot, cb.message.chat.id, user)
+        await show_menu(cb.bot, cb.message.chat.id, user)
+    elif status is None:
+        await cb.answer("Couldn't verify right now. Try again.", show_alert=True)
+    else:
+        await cb.answer("Join the channels first.", show_alert=True)
+        await show_join(cb.bot, cb.message.chat.id, user)
 
 
 @dp.callback_query(F.data == "menu")
@@ -1199,12 +1012,12 @@ async def on_share(cb):
 
 async def handle_tiktok(message, url):
     user = message.from_user
-    if not await require_verified(message.bot, message.chat.id, user):
-        return
     try:
         await message.delete()
     except TelegramAPIError:
         pass
+    if not await require_verified(message.bot, message.chat.id, user):
+        return
     s = session(user.id)
     await show(message.bot, message.chat.id, user.id, random.choice(SQUARE_BACKGROUNDS),
                f"<b>◈ CHECKING TIKTOK ◈</b>\n<i>Please wait...</i>\n<i>{html.escape(BRAND_LINE)}</i>", [])
@@ -1224,9 +1037,8 @@ def _owner_is_writing(message):
 
 @dp.message(Command("broadcast"))
 async def on_broadcast_command(message: Message):
-    if not is_owner(message.from_user):
+    if message.from_user.id != OWNER_ID:
         return
-    await remember_user(message.from_user.id)
     BROADCAST_WAIT.add(message.from_user.id)
     await message.answer("Send the message to broadcast (text, photo, or video). Send /cancel to stop.")
 
@@ -1255,18 +1067,12 @@ async def on_broadcast_content(message: Message):
 
 @dp.callback_query(F.data == "bc_cancel")
 async def on_bc_cancel(cb):
-    if not is_owner(cb.from_user):
-        await cb.answer("Owner only.", show_alert=True)
-        return
     BROADCAST_PENDING.pop(cb.from_user.id, None)
     await cb.answer("Broadcast cancelled.")
 
 
 @dp.callback_query(F.data == "bc_send")
 async def on_bc_send(cb):
-    if not is_owner(cb.from_user):
-        await cb.answer("Owner only.", show_alert=True)
-        return
     pending = BROADCAST_PENDING.pop(cb.from_user.id, None)
     if not pending:
         await cb.answer("Nothing to send. Use /broadcast again.", show_alert=True)
@@ -1303,12 +1109,12 @@ async def on_number(message):
         return  # ordinary chat: ignore
     user = message.from_user
     number = parse_number(text)
-    if not await require_verified(message.bot, message.chat.id, user):
-        return
     try:
         await message.delete()
     except TelegramAPIError:
         pass
+    if not await require_verified(message.bot, message.chat.id, user):
+        return
     if not number:
         await message.answer(
             "That number doesn't look right. Start with ? or ¿ and include the country code, "
@@ -1358,15 +1164,15 @@ def prepare_assets():
 
 
 async def keepalive_loop(url, interval=600):
-    """Ping our own /health endpoint using the shared HTTP connection pool."""
-    client = await http_client()
-    while True:
-        await asyncio.sleep(interval)
-        try:
-            resp = await client.get(url.rstrip("/") + "/health")
-            log.info("Keep-alive -> %s", resp.status_code)
-        except Exception as exc:
-            log.warning("Keep-alive failed: %s", type(exc).__name__)
+    """Ping our own /health so Render's free plan does not put the service to sleep."""
+    async with httpx.AsyncClient(timeout=20) as client:
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                resp = await client.get(url.rstrip("/") + "/health")
+                log.info("Keep-alive -> %s", resp.status_code)
+            except Exception as exc:
+                log.warning("Keep-alive failed: %s", exc)
 
 
 async def main():
@@ -1374,33 +1180,19 @@ async def main():
         raise SystemExit("BOT_TOKEN is not set. Add it in Render environment variables.")
     if not BANCHECK_API_KEY:
         log.warning("BANCHECK_API_KEY is not set. Ban checks will show a setup message.")
+    if OWNER_ID:
+        log.info("Owner ID set: %s", OWNER_ID)
+    else:
+        log.warning("OWNER_ID is not set or has no digits: owner features are off.")
     prepare_assets()
     await db_init()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    if OWNER_IDS:
-        log.info("Owner authorization loaded for %s numeric ID(s)", len(OWNER_IDS))
-    else:
-        log.warning("No valid OWNER_ID / OWNER_IDS set; owner-only features will not be available")
-    try:
-        await bot.set_my_description(description=BOT_DESCRIPTION[:512])
-        await bot.set_my_short_description(short_description=BOT_SHORT_DESCRIPTION[:120])
-        log.info(
-            "Bot description set (description=%s/512, short=%s/120)",
-            len(BOT_DESCRIPTION[:512]), len(BOT_SHORT_DESCRIPTION[:120]),
-        )
-    except TelegramAPIError as exc:
-        log.warning("Could not set bot description: %s", exc)
     await health_server()
     if RENDER_EXTERNAL_URL:
         asyncio.create_task(keepalive_loop(RENDER_EXTERNAL_URL))
     await bot.delete_webhook(drop_pending_updates=True)
     log.info("%s is running. %s", BOT_NAME, BRAND_LINE)
-    try:
-        await dp.start_polling(bot)
-    finally:
-        if _HTTP_CLIENT is not None:
-            await _HTTP_CLIENT.aclose()
-        await bot.session.close()
+    await dp.start_polling(bot, handle_as_tasks=True)
 
 
 if __name__ == "__main__":
