@@ -1,0 +1,35 @@
+services:
+  - type: web
+    name: nucifer-riom
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: BOT_TOKEN
+        sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: BANCHECK_API_KEY
+        sync: false
+      - key: BANCHECK_BASE
+        value: https://baron0.com
+      - key: RAPIDAPI_KEY
+        sync: false
+      - key: RAPIDAPI_HOST
+        value: tiktok-download5.p.rapidapi.com
+      - key: CHANNEL_1_ID
+        value: "@Boltix_labs"
+      - key: CHANNEL_1_URL
+        value: https://t.me/Boltix_labs
+      - key: CHANNEL_2_ID
+        value: "@Hoshigami_anime"
+      - key: CHANNEL_2_URL
+        value: https://t.me/Hoshigami_anime
+      - key: CONTACT_URL
+        sync: false
