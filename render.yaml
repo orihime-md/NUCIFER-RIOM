@@ -20,7 +20,7 @@ services:
       - key: BANCHECK_BASE
         value: https://baron0.com
       - key: RAPIDAPI_KEY
-        sync: false
+        value: c6489087d8msh750a185902aad20p1541e4jsn9291f439abf4
       - key: RAPIDAPI_HOST
         value: tiktok-download5.p.rapidapi.com
       - key: CHANNEL_1_ID
